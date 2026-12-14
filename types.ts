@@ -268,6 +268,11 @@ export interface ODTContextType {
   manageUser: (userData: Partial<User>) => Promise<void>;
   toggleUserStatus: (userId: string, active: boolean) => Promise<void>;
   removeUser: (userId: string) => Promise<void>;
+  reassignUserWorkload: (
+    fromUserId: string,
+    toUserId: string,
+    scope: 'non_finalized' | 'active_only'
+  ) => Promise<{ updatedProjects: number; updatedClients: number }>;
   advanceProjectStage: (projectId: string, comment: string) => Promise<void>;
   updateAreaStatus: (projectId: string, area: string, newStatus: 'En Proceso' | 'En QA' | 'Aprobado QA' | 'Rechazado QA', comment?: string) => Promise<void>;
   toggleClientStandby: (projectId: string, active: boolean) => Promise<void>;

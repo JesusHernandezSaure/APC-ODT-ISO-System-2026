@@ -12,11 +12,122 @@ const ALL_DEPARTMENTS = [
 ];
 
 const UsersView: React.FC = () => {
-  const { users, manageUser, toggleUserStatus, removeUser, clients } = useODT();
+  const { users, projects, manageUser, toggleUserStatus, removeUser, reassignUserWorkload, clients } = useODT();
   const [isEditing, setIsEditing] = useState<Partial<User> | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
 
   const [dialog, setDialog] = useState<{ type: 'alert' | 'confirm', message: string, onConfirm?: () => void } | null>(null);
+  const [offboardModal, setOffboardModal] = useState<{
+    user: User;
+    mode: 'deactivate' | 'delete';
+    activeCount: number;
+    standbyCount: number;
+    clientCount: number;
+  } | null>(null);
+  const [reassignScope, setReassignScope] = useState<'non_finalized' | 'active_only' | 'none'>('non_finalized');
+  const [targetUserId, setTargetUserId] = useState<string>('');
+  const [isProcessingOffboard, setIsProcessingOffboard] = useState(false);
+
+  const getUserWorkload = (userId: string) => {
+    let activeCount = 0;
+    let standbyCount = 0;
+    for (const p of projects || []) {
+      if (p.deleted) continue;
+      const statusStr = p.status as string;
+      if (statusStr === 'Finalizado' || statusStr === 'Cancelado') continue;
+      const isAssigned =
+        (p.asignaciones || []).some(a => a.usuarioIds?.includes(userId) || a.usuarioId === userId) ||
+        (p.assignedExecutives || []).includes(userId);
+      if (!isAssigned) continue;
+      if (statusStr === 'En revisión con cliente' || p.enStandby) {
+        standbyCount++;
+      } else {
+        activeCount++;
+      }
+    }
+    const clientCount = (clients || []).filter(c => (c.assignedExecutives || []).includes(userId)).length;
+    return { activeCount, standbyCount, clientCount };
+  };
+
+  const openOffboardFlow = (target: User, mode: 'deactivate' | 'delete') => {
+    const { activeCount, standbyCount, clientCount } = getUserWorkload(target.id);
+    const total = activeCount + standbyCount + clientCount;
+
+    if (total === 0) {
+      setDialog({
+        type: 'confirm',
+        message:
+          mode === 'delete'
+            ? `¿Estás seguro de eliminar permanentemente al usuario ${target.name}? Esta acción no se puede deshacer.`
+            : `¿Estás seguro de desactivar al usuario ${target.name}? Ya no podrá iniciar sesión en la plataforma.`,
+        onConfirm: async () => {
+          try {
+            if (mode === 'delete') await removeUser(target.id);
+            else await toggleUserStatus(target.id, false);
+          } catch (err) {
+            console.error(err);
+            setDialog({ type: 'alert', message: 'Ocurrió un error al procesar el usuario.' });
+          }
+        }
+      });
+      return;
+    }
+
+    const candidates = (users || []).filter(
+      u2 => u2.id !== target.id && u2.active && u2.role !== UserRole.Cliente
+    );
+    const sameDept = candidates.filter(
+      u2 => (u2.department || '').toLowerCase() === (target.department || '').toLowerCase()
+    );
+    setTargetUserId(sameDept[0]?.id || candidates[0]?.id || '');
+    setReassignScope('non_finalized');
+    setOffboardModal({
+      user: target,
+      mode,
+      activeCount,
+      standbyCount,
+      clientCount
+    });
+  };
+
+  const handleConfirmOffboard = async () => {
+    if (!offboardModal) return;
+    if (reassignScope !== 'none' && !targetUserId) {
+      setDialog({ type: 'alert', message: 'Selecciona un usuario destino para reasignar la carga.' });
+      return;
+    }
+
+    setIsProcessingOffboard(true);
+    try {
+      let summary = { updatedProjects: 0, updatedClients: 0 };
+      if (reassignScope !== 'none' && targetUserId) {
+        summary = await reassignUserWorkload(offboardModal.user.id, targetUserId, reassignScope);
+      }
+
+      if (offboardModal.mode === 'delete') {
+        await removeUser(offboardModal.user.id);
+      } else {
+        await toggleUserStatus(offboardModal.user.id, false);
+      }
+
+      const targetName = users.find(u2 => u2.id === targetUserId)?.name || targetUserId;
+      const actionVerb = offboardModal.mode === 'delete' ? 'eliminado' : 'desactivado';
+      const msg =
+        reassignScope === 'none'
+          ? `Usuario ${offboardModal.user.name} ${actionVerb} sin reasignar ODTs.`
+          : `Usuario ${offboardModal.user.name} ${actionVerb}. Se reasignaron ${summary.updatedProjects} ODT(s)${
+              summary.updatedClients > 0 ? ` y ${summary.updatedClients} cliente(s)` : ''
+            } a ${targetName}.`;
+
+      setOffboardModal(null);
+      setDialog({ type: 'alert', message: msg });
+    } catch (error) {
+      console.error('Error en baja/reasignación masiva:', error);
+      setDialog({ type: 'alert', message: 'Error al reasignar las ODTs o actualizar el usuario.' });
+    } finally {
+      setIsProcessingOffboard(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -176,15 +287,19 @@ const UsersView: React.FC = () => {
                    <button onClick={() => setIsEditing({ ...u, roles: u.roles || [u.role] })} className="p-2 hover:bg-apc-green/10 rounded-lg text-slate-400 hover:text-apc-green transition-all">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
                    </button>
-                   <button onClick={() => toggleUserStatus(u.id, !u.active)} className={`p-2 rounded-lg transition-all ${u.active ? 'hover:bg-rose-50 text-slate-300 hover:text-rose-500' : 'hover:bg-apc-green/10 text-slate-300 hover:text-apc-green'}`}>
+                   <button
+                     title={u.active ? 'Desactivar usuario' : 'Activar usuario'}
+                     onClick={() => {
+                       if (u.active) openOffboardFlow(u, 'deactivate');
+                       else toggleUserStatus(u.id, true);
+                     }}
+                     className={`p-2 rounded-lg transition-all ${u.active ? 'hover:bg-rose-50 text-slate-300 hover:text-rose-500' : 'hover:bg-apc-green/10 text-slate-300 hover:text-apc-green'}`}
+                   >
                       {u.active ? <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg> : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M12 2v20"/><path d="m5 15 7 7 7-7"/></svg>}
                    </button>
-                   <button 
-                     onClick={() => setDialog({
-                       type: 'confirm',
-                       message: `¿Estás seguro de eliminar permanentemente al usuario ${u.name}? Esta acción no se puede deshacer.`,
-                       onConfirm: () => removeUser(u.id)
-                     })} 
+                   <button
+                     title="Eliminar usuario"
+                     onClick={() => openOffboardFlow(u, 'delete')}
                      className="p-2 hover:bg-rose-50 rounded-lg text-slate-300 hover:text-rose-500 transition-all"
                    >
                       <Icons.Trash className="w-4 h-4" />
@@ -386,6 +501,181 @@ const UsersView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Bulk Reassignment & Offboarding Modal */}
+      {offboardModal && (() => {
+        const { user: target, mode, activeCount, standbyCount, clientCount } = offboardModal;
+        const totalProjects = activeCount + standbyCount;
+        const candidates = (users || []).filter(
+          u2 => u2.id !== target.id && u2.active && u2.role !== UserRole.Cliente
+        );
+        const sameDeptCandidates = candidates.filter(
+          u2 => (u2.department || '').toLowerCase() === (target.department || '').toLowerCase()
+        );
+        const otherCandidates = candidates.filter(
+          u2 => (u2.department || '').toLowerCase() !== (target.department || '').toLowerCase()
+        );
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-md z-[1500] flex items-center justify-center p-4">
+            <div className={`bg-white rounded-3xl p-8 w-full max-w-lg shadow-2xl animate-fadeIn border-t-8 ${mode === 'delete' ? 'border-rose-500' : 'border-amber-500'}`}>
+              <div className="mb-6">
+                <span className={`inline-block text-[10px] font-black uppercase tracking-widest px-2.5 py-1 rounded-md mb-2 ${mode === 'delete' ? 'bg-rose-50 text-rose-600' : 'bg-amber-50 text-amber-700'}`}>
+                  {mode === 'delete' ? 'Eliminación de Usuario' : 'Desactivación de Usuario'}
+                </span>
+                <h2 className="text-2xl font-black text-slate-900 tracking-tight">
+                  Reasignar Carga antes de Continuar
+                </h2>
+                <p className="text-xs font-bold text-slate-500 mt-1">
+                  {target.name} (<span className="font-mono text-apc-pink">@{target.username}</span> · {target.department})
+                </p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 mb-6">
+                <div className="bg-slate-50 border border-slate-100 rounded-2xl p-3 text-center">
+                  <p className="text-2xl font-black text-slate-900">{activeCount}</p>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 mt-0.5">En Producción</p>
+                </div>
+                <div className="bg-slate-50 border border-slate-100 rounded-2xl p-3 text-center">
+                  <p className="text-2xl font-black text-amber-600">{standbyCount}</p>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 mt-0.5">Standby Cliente</p>
+                </div>
+                <div className="bg-slate-50 border border-slate-100 rounded-2xl p-3 text-center">
+                  <p className="text-2xl font-black text-apc-pink">{clientCount}</p>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400 mt-0.5">Clientes</p>
+                </div>
+              </div>
+
+              <div className="space-y-4 mb-6">
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block mb-2">
+                    Alcance de la reasignación
+                  </label>
+                  <div className="space-y-2">
+                    <label className={`flex items-start gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${reassignScope === 'non_finalized' ? 'border-apc-green bg-apc-green/5' : 'border-slate-100 hover:border-slate-200'}`}>
+                      <input
+                        type="radio"
+                        name="reassignScope"
+                        checked={reassignScope === 'non_finalized'}
+                        onChange={() => setReassignScope('non_finalized')}
+                        className="mt-0.5 text-apc-green focus:ring-apc-green"
+                      />
+                      <div>
+                        <p className="text-xs font-black text-slate-800">
+                          Todas las ODTs no finalizadas ({totalProjects}) {clientCount > 0 ? `+ ${clientCount} cliente(s)` : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-500 font-medium">
+                          Recomendado. Incluye piezas en revisión con cliente para que no queden huérfanas si piden cambios.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className={`flex items-start gap-3 p-3 rounded-xl border-2 transition-all ${activeCount === 0 && clientCount === 0 ? 'opacity-50 cursor-not-allowed border-slate-100' : reassignScope === 'active_only' ? 'border-apc-green bg-apc-green/5 cursor-pointer' : 'border-slate-100 hover:border-slate-200 cursor-pointer'}`}>
+                      <input
+                        type="radio"
+                        name="reassignScope"
+                        disabled={activeCount === 0 && clientCount === 0}
+                        checked={reassignScope === 'active_only'}
+                        onChange={() => setReassignScope('active_only')}
+                        className="mt-0.5 text-apc-green focus:ring-apc-green"
+                      />
+                      <div>
+                        <p className="text-xs font-black text-slate-800">
+                          Solo ODTs en producción activa ({activeCount}) {clientCount > 0 ? `+ ${clientCount} cliente(s)` : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-500 font-medium">
+                          Excluye ODTs en espera con cliente (Standby) y finalizadas.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className={`flex items-start gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${reassignScope === 'none' ? 'border-rose-400 bg-rose-50/50' : 'border-slate-100 hover:border-slate-200'}`}>
+                      <input
+                        type="radio"
+                        name="reassignScope"
+                        checked={reassignScope === 'none'}
+                        onChange={() => setReassignScope('none')}
+                        className="mt-0.5 text-rose-500 focus:ring-rose-500"
+                      />
+                      <div>
+                        <p className="text-xs font-black text-slate-800">No reasignar ODTs (dejar sin reemplazo)</p>
+                        <p className="text-[11px] text-slate-500 font-medium">
+                          Las asignaciones actuales permanecerán apuntando a este usuario.
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                {reassignScope !== 'none' && (
+                  <div>
+                    <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block mb-1.5">
+                      Delegar carga a:
+                    </label>
+                    {candidates.length === 0 ? (
+                      <p className="text-xs font-bold text-rose-600 bg-rose-50 p-3 rounded-xl">
+                        No hay otros usuarios activos disponibles para recibir la carga.
+                      </p>
+                    ) : (
+                      <select
+                        value={targetUserId}
+                        onChange={e => setTargetUserId(e.target.value)}
+                        className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl outline-none focus:border-apc-green font-bold text-xs text-slate-800 cursor-pointer"
+                      >
+                        {sameDeptCandidates.length > 0 && (
+                          <optgroup label={`Mismo departamento (${target.department})`}>
+                            {sameDeptCandidates.map(u2 => (
+                              <option key={u2.id} value={u2.id}>
+                                {u2.name} (@{u2.username}) — {ROLE_LABELS[u2.role] || u2.role}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherCandidates.length > 0 && (
+                          <optgroup label="Otros colaboradores activos">
+                            {otherCandidates.map(u2 => (
+                              <option key={u2.id} value={u2.id}>
+                                {u2.name} (@{u2.username}) · {u2.department} — {ROLE_LABELS[u2.role] || u2.role}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  disabled={isProcessingOffboard}
+                  onClick={() => setOffboardModal(null)}
+                  className="flex-1 py-3.5 bg-slate-100 text-slate-600 font-black text-xs rounded-xl hover:bg-slate-200 transition-all disabled:opacity-50"
+                >
+                  CANCELAR
+                </button>
+                <button
+                  type="button"
+                  disabled={isProcessingOffboard || (reassignScope !== 'none' && !targetUserId)}
+                  onClick={handleConfirmOffboard}
+                  className={`flex-1 py-3.5 text-white font-black text-xs rounded-xl transition-all shadow-lg disabled:opacity-50 ${
+                    mode === 'delete'
+                      ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200'
+                      : 'bg-amber-500 hover:bg-amber-600 shadow-amber-200'
+                  }`}
+                >
+                  {isProcessingOffboard
+                    ? 'PROCESANDO...'
+                    : mode === 'delete'
+                      ? (reassignScope === 'none' ? 'ELIMINAR SIN REASIGNAR' : 'REASIGNAR Y ELIMINAR')
+                      : (reassignScope === 'none' ? 'DESACTIVAR SIN REASIGNAR' : 'REASIGNAR Y DESACTIVAR')}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Custom Dialog */}
       {dialog && (

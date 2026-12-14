@@ -1305,6 +1305,164 @@ export const ODTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await set(ref(db, `users/${userId}`), null);
   };
 
+  const reassignUserWorkload = async (
+    fromUserId: string,
+    toUserId: string,
+    scope: 'non_finalized' | 'active_only'
+  ): Promise<{ updatedProjects: number; updatedClients: number }> => {
+    if (!db || !user || !fromUserId || !toUserId || fromUserId === toUserId) {
+      return { updatedProjects: 0, updatedClients: 0 };
+    }
+
+    const fromUser = users.find(u => u.id === fromUserId);
+    const toUser = users.find(u => u.id === toUserId);
+    const fromName = fromUser?.name || fromUserId;
+    const toName = toUser?.name || toUserId;
+    const nowIso = new Date().toISOString();
+
+    const matchingProjects = projects.filter(p => {
+      if (p.deleted) return false;
+      const statusStr = p.status as string;
+      if (statusStr === 'Finalizado' || statusStr === 'Cancelado') return false;
+      if (scope === 'active_only' && (statusStr === 'En revisión con cliente' || !!p.enStandby)) {
+        return false;
+      }
+      const inAsignaciones = (p.asignaciones || []).some(
+        a => a.usuarioIds?.includes(fromUserId) || a.usuarioId === fromUserId
+      );
+      const inExecutives = (p.assignedExecutives || []).includes(fromUserId);
+      return inAsignaciones || inExecutives;
+    });
+
+    const CHUNK_SIZE = 30;
+    for (let i = 0; i < matchingProjects.length; i += CHUNK_SIZE) {
+      const chunk = matchingProjects.slice(i, i + CHUNK_SIZE);
+      const batchUpdates: Record<string, unknown> = {};
+
+      await Promise.all(
+        chunk.map(async (p, idx) => {
+          const nextAsignaciones = (p.asignaciones || []).map(a => {
+            const hasFrom = a.usuarioIds?.includes(fromUserId) || a.usuarioId === fromUserId;
+            if (!hasFrom) return a;
+            const currentIds = a.usuarioIds && a.usuarioIds.length > 0
+              ? a.usuarioIds
+              : (a.usuarioId ? [a.usuarioId] : []);
+            const replacedIds = Array.from(
+              new Set(currentIds.map(id => (id === fromUserId ? toUserId : id)).filter(Boolean))
+            );
+            const rest = { ...a };
+            delete rest.usuarioId;
+            return {
+              ...rest,
+              usuarioIds: replacedIds
+            };
+          });
+
+          const hasExec = (p.assignedExecutives || []).includes(fromUserId);
+          const nextExecutives = hasExec
+            ? Array.from(
+                new Set((p.assignedExecutives || []).map(id => (id === fromUserId ? toUserId : id)).filter(Boolean))
+              )
+            : undefined;
+
+          let existingComments: ProjectComment[] = Array.isArray(p.comentarios) ? p.comentarios : [];
+          try {
+            const snap = await get(ref(db!, `project_details/${p.id}/comentarios`));
+            if (snap.exists()) {
+              const val = snap.val();
+              existingComments = Array.isArray(val) ? val : Object.values(val || {});
+            }
+          } catch (e) {
+            console.error(`Error fetching comments during bulk reassign for ${p.id}:`, e);
+          }
+
+          const sysComment: ProjectComment = {
+            id: `sys-${Date.now()}-${i + idx}-${Math.floor(Math.random() * 1000)}`,
+            authorId: user.id,
+            authorName: 'SISTEMA',
+            text: `REASIGNACIÓN MASIVA: Se transfirió la asignación de [${fromName}] a [${toName}] por baja/desactivación de usuario.`,
+            createdAt: nowIso,
+            isSystemEvent: true,
+            tipo: 'SISTEMA'
+          };
+
+          const seenIds = new Set<string>();
+          const mergedComments: ProjectComment[] = [];
+          for (const cmd of [sysComment, ...existingComments]) {
+            if (cmd && cmd.id) {
+              if (!seenIds.has(cmd.id)) {
+                seenIds.add(cmd.id);
+                mergedComments.push(cmd);
+              }
+            } else if (cmd) {
+              mergedComments.push(cmd);
+            }
+          }
+
+          const updatesForProject: Record<string, unknown> = {
+            asignaciones: nextAsignaciones,
+            updatedAt: nowIso
+          };
+          if (nextExecutives !== undefined) {
+            updatesForProject.assignedExecutives = nextExecutives;
+          }
+
+          const simulatedProject: Project = {
+            ...p,
+            asignaciones: nextAsignaciones,
+            ...(nextExecutives !== undefined ? { assignedExecutives: nextExecutives } : {}),
+            comentarios: mergedComments,
+            updatedAt: nowIso
+          };
+          const calculatedMetrics = computeProjectMetrics(simulatedProject);
+          Object.entries(calculatedMetrics).forEach(([k, v]) => {
+            if (v !== undefined) updatesForProject[k] = v;
+          });
+
+          Object.entries(updatesForProject).forEach(([k, v]) => {
+            if (v !== undefined) {
+              batchUpdates[`projects/${p.id}/${k}`] = stripUndefined(v);
+            }
+          });
+          batchUpdates[`project_details/${p.id}/comentarios`] = stripUndefined(mergedComments);
+        })
+      );
+
+      if (Object.keys(batchUpdates).length > 0) {
+        await update(ref(db), batchUpdates);
+      }
+    }
+
+    const matchingClients = clients.filter(c => (c.assignedExecutives || []).includes(fromUserId));
+    if (matchingClients.length > 0) {
+      const clientUpdates: Record<string, unknown> = {};
+      matchingClients.forEach(c => {
+        const nextExecs = Array.from(
+          new Set((c.assignedExecutives || []).map(id => (id === fromUserId ? toUserId : id)).filter(Boolean))
+        );
+        clientUpdates[`clients/${c.id}/assignedExecutives`] = nextExecs;
+      });
+      await update(ref(db), clientUpdates);
+    }
+
+    if (matchingProjects.length > 0 || matchingClients.length > 0) {
+      const parts: string[] = [];
+      if (matchingProjects.length > 0) parts.push(`${matchingProjects.length} ODT(s)`);
+      if (matchingClients.length > 0) parts.push(`${matchingClients.length} cliente(s)`);
+      await createNotification({
+        userId: toUserId,
+        title: '🎯 REASIGNACIÓN MASIVA',
+        message: `Se te transfirieron ${parts.join(' y ')} que estaban asignados a ${fromName}.`,
+        type: 'assignment'
+      });
+    }
+
+    return {
+      updatedProjects: matchingProjects.length,
+      updatedClients: matchingClients.length
+    };
+  };
+
   const addTraceabilityComment = async (projectId: string, text: string, tipo?: ProjectComment['tipo'], contenidoHTML?: string) => {
     if (!db || !user) return;
     const project = projects.find(p => p.id === projectId);
@@ -1852,7 +2010,7 @@ export const ODTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       },
       addProject, 
       addTraceabilityComment,
-      removeProject, restoreProject, manageUser, toggleUserStatus, removeUser, advanceProjectStage, 
+      removeProject, restoreProject, manageUser, toggleUserStatus, removeUser, reassignUserWorkload, advanceProjectStage, 
       updateAreaStatus, toggleClientStandby, getRoadmapStages,
       updateQAChecklist,
       addMaterial, updateMaterialStatus, updateProjectDate, updateProjectId, updateProjectAreas, fastTrackProject, earlyCloseProject, markNotificationAsRead, clearNotifications
